@@ -64,6 +64,13 @@ else:
         if m.get("signature_error"):
             sys.exit(1)
         print(json.dumps(m["sig"]) if "sig" in m else "", end="")
+    elif a[0] == "sign":
+        signer = {}
+        for flag, field in (("--name", "name"), ("--url", "url")):
+            if flag in a and not m.get("ignore_metadata"):
+                signer[field] = a[a.index(flag)+1]
+        m["sig"] = {"did": "did:jwk:fixture", "signer": signer}
+        pathlib.Path(a[1]).write_text(json.dumps(m))
     elif a[0] == "manifest":
         print(json.dumps({k: v for k, v in m.items() if k not in ("sig", "signature_error", "invalid")}))
     else:
@@ -157,6 +164,25 @@ else:
         m["hashes"]["variants/"+MAC] = "e"*64
         p.write_text(json.dumps(m))
         self.reject("Verify final release manifest and expected signer")
+
+    def test_inline_signer_metadata_is_optional_and_passed_verbatim(self):
+        p = pathlib.Path(self.env["LGX_PATH"])
+        for name, url in [("", ""), ("Terricola", ""),
+                          ("", "https://terricola.wei.limo"),
+                          ("Terricola ' \" $(touch should-not-exist)",
+                           "https://terricola.wei.limo")]:
+            p.write_text(json.dumps(package(REQUESTED)))
+            self.accept("Sign (inline)", SIGNING_KEY="synthetic-fixture",
+                        SIGNER_NAME=name, SIGNER_URL=url)
+            signer = json.loads(p.read_text())["sig"]["signer"]
+            self.assertEqual(signer, {k: v for k, v in (("name", name), ("url", url)) if v})
+            self.assertFalse((self.root / "should-not-exist").exists())
+
+    def test_inline_signer_metadata_missing_rejected(self):
+        p = pathlib.Path(self.env["LGX_PATH"])
+        p.write_text(json.dumps(package(REQUESTED, ignore_metadata=True)))
+        self.reject("Sign (inline)", SIGNING_KEY="synthetic-fixture",
+                    SIGNER_NAME="Terricola", SIGNER_URL="https://terricola.wei.limo")
 
     def test_filter_rejects_missing_platform(self):
         nix = self.bin / "nix"

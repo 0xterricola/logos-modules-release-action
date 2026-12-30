@@ -358,6 +358,20 @@ Three mutually exclusive `signing_mode` values:
 | `inline`   | `lgx sign` inside the workflow       | GitHub Actions `signing_key` secret (JWK string)      |
 | `external` | a user-supplied command (`signing_command`) | Anywhere — Jenkins, HSM, hardware token, ... |
 
+For `signing_mode: inline`, optional `signer_name` and `signer_url` are
+forwarded to LGX and checked before publication. Set them once in the caller:
+
+```yaml
+signing_mode: inline
+signer_name: "Your publisher name"
+signer_url: "https://example.com"
+```
+
+These are self-asserted display metadata; trust remains bound to the signing
+key. Empty inputs retain the existing behavior. External signers provide their
+own metadata. Already-published versions remain eligible for the existing
+skip path; new metadata is for subsequent releases, not rewriting old assets.
+
 For `signing_mode: external`, the workflow runs `signing_command` with
 two env vars set:
 

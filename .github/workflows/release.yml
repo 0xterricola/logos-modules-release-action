@@ -85,6 +85,14 @@ on:
         description: "One of: none, inline, external."
         type: string
         default: "none"
+      signer_name:
+        description: "Optional self-asserted display name for inline LGX signatures."
+        type: string
+        default: ""
+      signer_url:
+        description: "Optional self-asserted publisher URL for inline LGX signatures."
+        type: string
+        default: ""
       signing_command:
         description: |
           Shell command (signing_mode=external). Run as
@@ -848,6 +856,9 @@ jobs:
         if: inputs.publish && inputs.signing_mode == 'inline'
         env:
           SIGNING_KEY: ${{ secrets.signing_key }}
+          SIGNER_NAME: ${{ inputs.signer_name }}
+          SIGNER_URL: ${{ inputs.signer_url }}
+          LGX_PATH: ${{ steps.merge.outputs.lgx }}
         shell: bash
         run: |
           set -euo pipefail
@@ -858,8 +869,18 @@ jobs:
           trap 'rm -rf "$tmpd"' EXIT
           printf '%s' "$SIGNING_KEY" > "$tmpd/release.jwk"
           chmod 600 "$tmpd/release.jwk"
-          lgx sign "${{ steps.merge.outputs.lgx }}" --key release --keys-dir "$tmpd"
-          lgx verify "${{ steps.merge.outputs.lgx }}"
+          args=(sign "$LGX_PATH" --key release --keys-dir "$tmpd")
+          if [[ -n "$SIGNER_NAME" ]]; then args+=(--name "$SIGNER_NAME"); fi
+          if [[ -n "$SIGNER_URL" ]]; then args+=(--url "$SIGNER_URL"); fi
+          lgx "${args[@]}"
+          lgx verify "$LGX_PATH"
+          if [[ -n "$SIGNER_NAME" || -n "$SIGNER_URL" ]]; then
+            sig=$(lgx signature "$LGX_PATH")
+            jq -e --arg name "$SIGNER_NAME" --arg url "$SIGNER_URL" '
+              ($name == "" or .signer.name == $name) and
+              ($url == "" or .signer.url == $url)
+            ' <<<"$sig" >/dev/null || { echo "::error::inline signing metadata does not match configured publisher"; exit 1; }
+          fi
 
       - name: Sign (external)
         if: inputs.publish && inputs.signing_mode == 'external'
