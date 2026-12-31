@@ -306,7 +306,14 @@ By default `rebuild-index.yml` downloads the published `index` release and
 reuses every package whose URL and `sha256` digest are unchanged, so normal
 runs only download and verify newly published releases. Scheduled runs (every
 6 hours) and runs with `full_rebuild: true` skip reuse and perform a full
-rescan.
+rescan. All runs retain the previous index for comparison and recovery.
+When only `generatedAt` changes, the existing index stays published; missing
+icons can be repaired independently. Changed icons are uploaded before the
+index. If replacing the index fails, the workflow attempts to restore the
+previous valid bytes without overwriting a surviving asset, then reports
+failure. GitHub release asset replacement is not atomic; cancellation,
+runner loss or a failed recovery can still leave a temporary unavailable index.
+Scheduled verification and Logos Storage name refreshes still run.
 
 With both secrets, each run also uploads `index.json` to the Logos
 Storage nodes and publishes its CID under the name `catalog`:

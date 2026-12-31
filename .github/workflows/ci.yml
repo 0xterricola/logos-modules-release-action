@@ -36,8 +36,5 @@ jobs:
           python3 -m pip install --quiet --user yamllint
           "$(python3 -m site --user-base)/bin/yamllint" -s .
 
-  # `python:` job removed when `scripts/build_index.py` left this repo
-  # for `logos-co/logos-modules-release-tool` (its `index.py` now does
-  # the indexing; this action workflow only invokes it). The new tool
-  # repo owns its own Python tests; nothing python-shaped lives here
-  # anymore to compile or unit-test.
+      - name: Index workflow regression tests
+        run: python3 -m unittest discover -s tests -v

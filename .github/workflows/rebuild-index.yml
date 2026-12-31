@@ -79,14 +79,14 @@ on:
 # fans out N per-module releases, each firing a `rebuild-index`
 # repository_dispatch — without this they race to upload index.json
 # to the `index` release and the last writer is nondeterministic.
-# `index.py build` rescans the full release list each run, so a
-# newer run strictly supersedes an in-flight one: cancel-in-progress
-# coalesces the burst into one final, authoritative rebuild. (In a
-# reusable workflow `github.repository` is the CALLER's repo, so the
-# group is correctly per-catalog.)
+# `index.py build` rescans the full release list each run. A
+# queued rebuild rescans the release list when it starts. Do not
+# cancel an active publisher while its rolling asset is being replaced.
+# In a reusable workflow `github.repository` is the caller's repo,
+# so the group is correctly per-catalog.
 concurrency:
   group: rebuild-index-${{ github.repository }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 jobs:
   rebuild:
@@ -310,29 +310,51 @@ jobs:
           PY
           echo "::notice::collected $(wc -l < urls.txt) .lgx URL(s) from releases"
 
-      # The published index is the cache: `--reuse` keeps every entry whose
-      # URL and sha256 digest are unchanged. Scheduled runs and manual
-      # `full_rebuild` runs skip it and re-verify every package.
+      # Always retain the previous index and icons, even for a full rescan.
+      # A failed read of an existing index must not lead to replacing it
+      # without a recovery copy. Only an explicit missing release is benign.
       - name: Download the previous index
-        if: github.event_name != 'schedule' && inputs.full_rebuild != true
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
         shell: bash
         run: |
           set -euo pipefail
-          gh release download index --repo "$REPO" \
-            --pattern index.json --pattern '*.png' --dir _prev \
-            || echo "::notice::no previous index, rebuilding every package"
+          mkdir -p _prev
+          if ! gh api "repos/$REPO/releases/tags/index" > _prev/release.json 2> _prev/read-error; then
+            if grep -q '(HTTP 404)' _prev/read-error; then
+              echo "::notice::no previous index release"
+              exit 0
+            fi
+            cat _prev/read-error >&2
+            exit 1
+          fi
+          release_id=$(jq -er '.id | select(type == "number")' _prev/release.json)
+          # Read the paginated asset endpoint rather than trusting the
+          # release's embedded asset list, which can be stale or truncated.
+          gh api --paginate --slurp "repos/$REPO/releases/$release_id/assets?per_page=100" > _prev/assets.json
+          jq -e 'type == "array" and all(.[]; type == "array")' _prev/assets.json >/dev/null
+          if jq -e 'flatten(1) | any(.name == "index.json")' _prev/assets.json >/dev/null; then
+            gh release download index --repo "$REPO" --pattern index.json --dir _prev
+            if jq -e 'type == "object" and (.schemaVersion | type == "number") and (.packages | type == "array")' _prev/index.json >/dev/null; then
+              touch _prev/index.valid
+            else
+              echo "::warning::previous index is malformed; rebuilding without reuse or rollback"
+            fi
+          fi
+          if jq -e 'flatten(1) | any(.name | endswith(".png"))' _prev/assets.json >/dev/null; then
+            gh release download index --repo "$REPO" --pattern '*.png' --dir _prev
+          fi
 
       - name: Build index.json
         env:
           MODULE_RELEASES: ${{ steps.collect.outputs.module_releases }}
+          REUSE_INDEX: ${{ github.event_name != 'schedule' && inputs.full_rebuild != true }}
         shell: bash
         run: |
           set -euo pipefail
           extra_args=()
-          if [[ -f _prev/index.json ]]; then
+          if [[ "$REUSE_INDEX" == "true" && -f _prev/index.valid ]]; then
             extra_args+=(--reuse _prev/index.json)
           fi
           # Pass --allow-empty only when the repo has no non-draft module
@@ -352,19 +374,29 @@ jobs:
           # Small at-a-glance summary in the workflow log.
           jq '{ schemaVersion, repositoryName, packageCount: (.packages | length) }' index.json
 
-          # Stage only index.json plus icons not already published on the
-          # `index` release (content-addressed by sha256). Skipping unchanged
-          # PNGs avoids deleting and re-uploading every icon on each run (and
-          # eliminates the brief 404 window during replacement). Scheduled /
-          # full_rebuild runs have no `_prev/`, so all icons are uploaded to
-          # self-heal any missing asset.
+      # Compare every field except the generation timestamp. In particular,
+      # changes to URLs, digests, manifests, signatures or icons must publish.
+      # Keep the exact previous bytes when unchanged, including for storage
+      # name refreshes, and repair missing icon assets independently.
+      - name: Stage changed index and icons
+        id: stage
+        shell: bash
+        run: |
+          set -euo pipefail
           mkdir -p _upload
-          cp index.json _upload/index.json
-          total_icons=0
+          index_changed=true
+          if [[ -f _prev/index.valid ]]; then
+            jq -cS 'del(.generatedAt)' _prev/index.json > _prev/normalized.json
+            jq -cS 'del(.generatedAt)' index.json > _upload/normalized.json
+            if cmp -s _prev/normalized.json _upload/normalized.json; then
+              index_changed=false
+              cp _prev/index.json index.json
+              echo "::notice::catalog contents unchanged; keeping the published index"
+            fi
+          fi
           staged_icons=0
           shopt -s nullglob
           for png in ./*.png; do
-            total_icons=$((total_icons + 1))
             base="${png#./}"
             if [[ -f "_prev/$base" ]] && cmp -s "$png" "_prev/$base"; then
               continue
@@ -372,18 +404,67 @@ jobs:
             cp "$png" "_upload/$base"
             staged_icons=$((staged_icons + 1))
           done
-          echo "icon sidecars: ${total_icons} total, ${staged_icons} to upload"
+          echo "index_changed=$index_changed" >> "$GITHUB_OUTPUT"
+          echo "staged_icons=$staged_icons" >> "$GITHUB_OUTPUT"
 
-      - name: Replace the `index` release asset
+      # Upload icons first so a new index cannot reference an icon that
+      # failed to publish. An unchanged index is never replaced.
+      - name: Publish changed icon assets
+        if: steps.stage.outputs.staged_icons != '0'
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           tag_name: index
           name:     Catalog index (auto-updated)
           body:     "Auto-generated index of every per-module release in this repository."
-          files:    _upload/*
-          # `softprops/action-gh-release` updates existing releases with the
-          # same tag, replacing matching assets in-place while leaving
-          # unchanged icon assets untouched. No manual delete needed.
+          files:    _upload/*.png
+
+      - name: Replace the `index` release asset
+        id: publish-index
+        if: steps.stage.outputs.index_changed == 'true'
+        continue-on-error: true
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
+        with:
+          tag_name: index
+          name:     Catalog index (auto-updated)
+          body:     "Auto-generated index of every per-module release in this repository."
+          files:    index.json
+
+      # GitHub release asset replacement is delete-then-upload, not atomic.
+      # If it fails, restore the old bytes without clobbering any index
+      # that survived or was successfully uploaded. The run still fails
+      # so maintainers know the new catalog was not confirmed published.
+      - name: Recover previous index after failed replacement
+        if: ${{ !cancelled() && steps.publish-index.outcome == 'failure' }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -f _prev/index.valid ]]; then
+            mkdir -p _recovery
+            if gh release download index --repo "$REPO" --pattern index.json --dir _recovery; then
+              if cmp -s index.json _recovery/index.json || cmp -s _prev/index.json _recovery/index.json; then
+                echo "::notice::a known index is still available; no recovery write needed"
+              else
+                echo "::warning::an unexpected index is available; refusing to overwrite it"
+              fi
+            elif gh release upload index --repo "$REPO" _prev/index.json; then
+              mkdir -p _restored
+              if gh release download index --repo "$REPO" --pattern index.json --dir _restored \
+                && cmp -s _prev/index.json _restored/index.json; then
+                echo "::notice::restored and verified previous index asset"
+              else
+                echo "::error::previous index upload could not be verified; retry the rebuild"
+              fi
+            else
+              echo "::error::unable to restore the previous index asset; retry the rebuild"
+            fi
+          else
+            echo "::error::no valid previous index is available for recovery"
+          fi
+          echo "::error::index replacement was not confirmed; retry the rebuild"
+          exit 1
 
       - name: Check the storage secrets
         if: (env.STORAGE_NODES != '') != (env.HAS_NAME_KEY == 'true')
